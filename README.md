@@ -1,112 +1,97 @@
 # mmWave Human Activity Recognition (HAR) using LD2410
 
-This project implements a complete pipeline for Real-Time Human Activity Recognition using the HLK-LD2410 mmWave radar sensor. By extracting macro and micro-movement signatures from the sensor's distance and energy readings, the system classifies human activities such as standing, walking, panting, punching, or remaining static.
+This repository contains a lightweight, end-to-end pipeline to classify human activities in real-time using the HLK-LD2410 24GHz mmWave radar sensor. By extracting macro- and micro-movement signatures from distance and energy gates, the system differentiates between standing, walking, panting, punching, and completely static environments.
 
-## 📡 How the LD2410 mmWave Sensor Works
+### 💡 Why I Built This
+The goal of this project was to explore non-invasive ambient sensing for smart homes and medical emergency detection. While traditional computer vision (cameras) can track human activity, they introduce severe privacy concerns in a household setting. I wanted to see if a cheap, highly accessible sensor like the HLK-LD2410 could serve as a viable, privacy-preserving proof of concept for classifying human states using edge machine learning.
 
-The HLK-LD2410 is a 24GHz Frequency-Modulated Continuous-Wave (FMCW) radar. It works by transmitting a continuous radio wave that sweeps through a range of frequencies. When this wave hits an object, it bounces back to the receiver.
+### 🛠️ Technical Challenges & Lessons Learned
+
+1. **UART Hardware Interface:** Setting up stable serial communication with the sensor using USB-to-TTL hardware was an initial hurdle, requiring careful debugging of baud rates and pin configurations.
+2. **Binary Data Parsing:** Decoding the sensor's raw binary engineering-mode packets stream was highly complex. I resolved this by leveraging Python-based serial streams to smoothly parse frame headers and extract accurate energy gate arrays.
+3. **Feature Selection & Engineering:** Identifying which features would actually give the model high separability required extensive research. Standard distance data wasn't enough, which led me to dive into frequency-domain feature engineering (Spectral Centroids) to successfully isolate micro-movements like heavy breathing/panting.
+4. **Real-Time Pipeline Latency:** Migrating from offline notebook training to live inference introduced strict timing constraints. While the live script successfully runs predictions on a rolling buffer, optimizing latency and handling edge-case signal noise remains an ongoing, iterative challenge.
+
+---
+
+## 📡 Hardware & Sensor Dynamics
+
+The HLK-LD2410 is a Frequency-Modulated Continuous-Wave (FMCW) radar operating at 24GHz. Instead of relying on raw distance alone, it tracks objects across distinct **distance gates (bins)**.
 
 ![LD2410 sensor](./images/sensor.png)
 
-* **Distance Calculation:** Because the transmitted frequency is constantly changing, there is a frequency difference (beat frequency) between the transmitted and received signals. This difference is directly proportional to the distance of the object.
-* **Movement & Micro-Motions:** The sensor divides the detection range into "distance gates" (bins). It tracks both moving energy (macro-movements like walking) and static energy (micro-movements like breathing/panting) by detecting minute phase shifts in the returning waves (the Doppler effect).
+* **Distance:** Calculated via the beat frequency (the difference between the transmitted and received swept-frequency signals).
+* **Micro vs. Macro Movements:** The sensor isolates moving energy (large physical displacements like walking) from static energy (micro-movements like breathing or chest walls moving while panting) by measuring phase shifts via the Doppler effect.
 
-## 🏃‍♂️ Activity Classes Supported
-
-The model is trained to classify the following states:
-
-1. **Standing** (Idle but upright)
-2. **Static** (No human presence / completely still)
-3. **Panting** (Heavy breathing, capturing micro-movements)
-4. **Walking** (Continuous displacement)
-5. **Punching** (Rapid, sharp, and sudden macro-movements)
+### Supported Activity Classes
+1. **Standing:** Upright but stationary human presence.
+2. **Static:** Completely empty room or zero human motion.
+3. **Panting:** Heavy breathing, isolating micro-motion signatures.
+4. **Walking:** Continuous physical displacement across distance gates.
+5. **Punching:** High-acceleration, rapid, sudden movements.
 
 ---
 
-## ⚙️ System Workflow: Sensor to Live Application
+## ⚙️ Architecture & Pipeline
 
-The architecture is built in four distinct stages, moving from raw hardware signals to a real-time machine learning inference pipeline.
+The pipeline is split into four sequential modules, moving from raw UART serial streams to a live machine learning inference loop.
+
+
 
 ### 1. Data Collection (`data_extraction.py`)
-
-The pipeline begins by interfacing with the LD2410 sensor in Engineering Mode to capture high-resolution data (approx. 10 Hz). Raw data including `Detection_Distance`, `Moving_Energy`, and `Static_Energy` across 9 distance gates are logged into CSV files for each specific activity.
+Interfaces with the LD2410 over serial using its raw engineering mode (~10 Hz sampling rate). It captures `Detection_Distance`, `Moving_Energy`, and `Static_Energy` across 9 active distance gates and outputs labeled CSV data.
 
 ### 2. Signal Processing & Feature Engineering (`notebooks/processing.ipynb`)
-
-Raw distance points are noisy and insufficient for direct classification. A sliding window of **20 time-steps** (~2 seconds of context) is applied to extract temporal and frequency-domain features:
-
-* **Velocity:** The first derivative (difference) of the moving window.
-* **Acceleration:** The second derivative, capturing sudden changes (essential for identifying "punching").
-* **Standard Deviation (Std):** Represents the overall spread/variance of movement within the time window.
-* **Spectral Centroid (FFT):** Calculated using `scipy.fft` in `utils/centroid.py`. It finds the "center of mass" of the frequency spectrum, which is highly effective at identifying rhythmic or cyclic movements like panting and walking.
-
-*(See `images/velocity.png`, `images/acceleration.png`, `images/std.png`, and `images/fft.png` for visual distributions of these features across classes).*
+Raw radar reflections are incredibly noisy. To fix this, we apply a sliding window of **20 time-steps** (~2 seconds of context) and derive four temporal and frequency features:
+* **Velocity:** First derivative of the moving window.
+* **Acceleration:** Second derivative, crucial for detecting sudden impulses like punching.
+* **Standard Deviation (Std):** Measures the signal variance and overall movement intensity.
+* **Spectral Centroid (FFT):** Calculated using `scipy.fft` inside `utils/centroid.py`. It computes the "center of mass" of the frequency spectrum, which accurately catches rhythmic patterns like walking or panting.
 
 ### 3. Model Training (`notebooks/training.ipynb`)
-
-The engineered features are combined into a structured dataset. We utilize an **Extra Trees Classifier** (`n_estimators=90`, `max_depth=10`), which handles non-linear boundaries extremely well while resisting overfitting.
+Features are aggregated into a unified dataset. We use an **Extra Trees Classifier** (`n_estimators=90`, `max_depth=10`). This model maps non-linear radar boundaries cleanly and keeps the model lightweight enough for fast local inference.
 
 ### 4. Real-Time Inference (`live.py`)
-
-For the live application, the sensor stream is continuously read into a `collections.deque` buffer (size 20). Every 0.1 seconds, the buffer computes the rolling velocity, standard deviation, acceleration, and FFT centroid on the fly. These features are fed into the pre-trained `ld2410_model.pkl` to yield a real-time prediction and confidence score.
+The live application streams raw data directly into a rolling `collections.deque` buffer of size 20. Every 0.1 seconds, the buffer computes the rolling velocity, acceleration, standard deviation, and FFT centroid on the fly, feeding them directly into `ld2410_model.pkl` for immediate classification.
 
 ---
 
-## 📊 Model Statistics & Evaluation
+## 📊 Evaluation & Metrics
 
-Our Extra Trees Classifier achieved an overall accuracy of **96.2%** on the holdout test set.
+The model achieves a **96.2% overall accuracy** on the holdout test set.
 
 ### Confusion Matrix
-
-The model demonstrates excellent separability, with minor overlap primarily between high-energy motions (e.g., walking vs. punching).
+Most misclassifications occur at the boundary of high-energy motions (e.g., distinguishing a very fast walk from a sudden punch).
 
 ![Confusion Matrix](./images/confusion.png)
 
-*Performance breakdown across the 5 classes. The strong diagonal indicates highly accurate predictions.*
-
 ### Feature Importance
-
-Understanding which features drive the model's decisions is crucial.
-
 
 ![Feature Importance](./images/importance.png)
 
-
-* **Standard Deviation (std)** is the most dominant feature, effectively separating dynamic actions (walking/punching) from static ones (standing/empty).
-* **Spectral Centroid** plays a vital role in distinguishing cyclic patterns (like panting) from random noise.
-* **Velocity and Acceleration** help isolate sharp, sudden movements (punching) from steady displacement (walking).
+* **Standard Deviation (std):** The most critical feature for isolating high-energy, dynamic states (walking/punching) from resting states.
+* **Spectral Centroid:** The key differentiator for rhythmic, micro-motion patterns like panting.
+* **Velocity & Acceleration:** Vital for pinpointing sharp, high-rate physical changes (punching).
 
 ---
 
-## 🚀 How to Run the Project
+## 🚀 Getting Started
 
 ### Prerequisites
-
 * Python 3.8+
-* HLK-LD2410 sensor connected via UART (e.g., CP2102 USB to TTL)
+* An HLK-LD2410 sensor connected to your machine via a USB-to-TTL serial adapter (e.g., CP2102).
+
+### Installation & Run Steps
 
 ```bash
-# 1. Clone the repo and install dependencies
+# 1. Clone the repository and install dependencies
 pip install pandas numpy scipy scikit-learn matplotlib seaborn joblib pyserial
 
-# 2. To extract your own training data (Modify COM port in script if needed)
-python data_extraction.py 
-# (Enter the activity name when prompted)
+# 2. Collect training data (Ensure you verify your COM/tty port inside the script)
+python data_extraction.py
 
 # 3. Process data and train the model
-# Run all cells in notebooks/processing.ipynb, followed by notebooks/training.ipynb
+# Open and execute all cells in notebooks/processing.ipynb and notebooks/training.ipynb
 
-# 4. Run the Live Application
+# 4. Spin up the real-time inference app
 python live.py
-
-```
-
-## 📁 Repository Structure
-
-* `/data/` - Raw CSV collections for each activity.
-* `/data_processed/` - Cleaned and feature-engineered dataset (`combined.csv`).
-* `/experimentation/` & `/notebooks/` - Jupyter notebooks and scripts for exploratory data analysis, plotting, and model training.
-* `/images/` - Graphs and plots of feature distributions and model metrics.
-* `/models/` - Serialized ML models (e.g., `ld2410_model.pkl`).
-* `/utils/` - Helper modules like `centroid.py` for FFT calculations.
-* `live.py` - Main execution script for real-time classification.
