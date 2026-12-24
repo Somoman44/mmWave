@@ -19,13 +19,10 @@ def load_recording_windows(
     """
     df = pd.read_csv(csv_path)
     n = len(df)
-    # TODO: extract M_COLS -> (R, 9) float32 and S_COLS -> (R, 9) float32
     channel1 = df[M_COLS].to_numpy(dtype='float32')
     channel2 = df[S_COLS].to_numpy(dtype='float32')
-    # TODO: stack along channel axis -> (2, R, 9) float32 and divide by 100.0
     stacked_chl = np.stack((channel1,channel2))
     stacked_chl = stacked_chl/100.0
-    # TODO: slice sliding windows over R with window_size & stride -> (N, 2, 20, 9) float32
     n_win = (n-window_size)//stride + 1
     windows = []
     for i in range(n_win):
@@ -46,13 +43,11 @@ def split_sessions(
     test_takes: tuple[int, ...] = (5,),
 ) -> dict[str, list[tuple[Path, int]]]:
     """Map split name ('train', 'val', 'test') to list of (csv_path, label_id)."""
-    # TODO: verify train/val/test take indices are disjoint
     st1 = set(train_takes)
     st2 = set(val_takes)
     st3 = set(test_takes)
     if (st1 & st2) or (st2 & st3) or (st1 & st3):
         raise ValueError
-    # TODO: for each class in CLASSES, build (dataset_dir / cls / f"take_{idx:02d}.csv", LABEL_MAP[cls])
     splits = {
         'train':[],
         'val':[],
@@ -74,7 +69,6 @@ def split_sessions(
             if not take_path.is_file():
                 raise FileNotFoundError
             splits['test'].append((take_path,LABEL_MAP[cls]))
-    # TODO: verify each path exists before returning
     return splits
 
 
@@ -91,10 +85,8 @@ def build_split_arrays(
     window_list = []
     label_list = []
     session_ids = []
-    # TODO: loop over (csv_path, label) in items
     for csv_path,label in items:
         session_id = f"{csv_path.parent.name}/{csv_path.stem}"
-    # TODO: get windows (N_i, 2, 20, 9) float32 and labels (N_i,) int64
         windows = load_recording_windows(csv_path,window_size,stride)
         n = len(windows)
         labels = np.full((n,),label,dtype='int64')
@@ -102,7 +94,6 @@ def build_split_arrays(
         session_ids.extend(ids)
         window_list.append(windows)
         label_list.append(labels)
-    # TODO: concatenate into X: (N_total, 2, 20, 9) float32 and y: (N_total,) int64
     X = np.concatenate(window_list)
     y = np.concatenate(label_list)
     return X,y,session_ids

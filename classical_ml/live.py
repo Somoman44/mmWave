@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 from collections import deque
 from utils.centroid import get_live_centroid
+from pathlib import Path
 import joblib
 logging.disable(logging.CRITICAL)
 
@@ -12,7 +13,8 @@ radar = LD2410(port='COM3')
 radar.enable_engineering_mode()
 radar.start()
 
-model = joblib.load('./models/ld2410_model.pkl')
+MODEL_PATH = Path(__file__).resolve().parent / 'models' / 'ld2410_model.pkl'
+model = joblib.load(MODEL_PATH)
 
 window_size = 20 
 distance_buffer = deque(maxlen=window_size)

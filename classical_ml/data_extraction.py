@@ -2,12 +2,13 @@ from LD2410 import *
 import time
 import logging
 import pandas as pd
+from pathlib import Path
 import numpy as np
 logging.disable(logging.CRITICAL)
 
 name = input("enter the name of the file :")
 
-file_path = f'data/{name}.csv'
+file_path = Path(__file__).resolve().parent / 'data' / f'{name}.csv'
 radar = LD2410(port='COM3')
 radar.enable_engineering_mode()
 radar.start()

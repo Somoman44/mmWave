@@ -18,7 +18,7 @@ The goal of this project was to explore non-invasive ambient sensing for smart h
 
 The HLK-LD2410 is a Frequency-Modulated Continuous-Wave (FMCW) radar operating at 24GHz. Instead of relying on raw distance alone, it tracks objects across distinct **distance gates (bins)**.
 
-![LD2410 sensor](./images/sensor.png)
+![LD2410 sensor](./classical_ml/images/sensor.png)
 
 * **Distance:** Calculated via the beat frequency (the difference between the transmitted and received swept-frequency signals).
 * **Micro vs. Macro Movements:** The sensor isolates moving energy (large physical displacements like walking) from static energy (micro-movements like breathing or chest walls moving while panting) by measuring phase shifts via the Doppler effect.
@@ -38,20 +38,20 @@ The pipeline is split into four sequential modules, moving from raw UART serial 
 
 
 
-### 1. Data Collection (`data_extraction.py`)
+### 1. Data Collection (`classical_ml/data_extraction.py`)
 Interfaces with the LD2410 over serial using its raw engineering mode (~10 Hz sampling rate). It captures `Detection_Distance`, `Moving_Energy`, and `Static_Energy` across 9 active distance gates and outputs labeled CSV data.
 
-### 2. Signal Processing & Feature Engineering (`notebooks/processing.ipynb`)
+### 2. Signal Processing & Feature Engineering (`classical_ml/notebooks/processing.ipynb`)
 Raw radar reflections are incredibly noisy. To fix this, we apply a sliding window of **20 time-steps** (~2 seconds of context) and derive four temporal and frequency features:
 * **Velocity:** First derivative of the moving window.
 * **Acceleration:** Second derivative, crucial for detecting sudden impulses like punching.
 * **Standard Deviation (Std):** Measures the signal variance and overall movement intensity.
-* **Spectral Centroid (FFT):** Calculated using `scipy.fft` inside `utils/centroid.py`. It computes the "center of mass" of the frequency spectrum, which accurately catches rhythmic patterns like walking or panting.
+* **Spectral Centroid (FFT):** Calculated using `scipy.fft` inside `classical_ml/utils/centroid.py`. It computes the "center of mass" of the frequency spectrum, which accurately catches rhythmic patterns like walking or panting.
 
-### 3. Model Training (`notebooks/training.ipynb`)
+### 3. Model Training (`classical_ml/notebooks/training.ipynb`)
 Features are aggregated into a unified dataset. We use an **Extra Trees Classifier** (`n_estimators=90`, `max_depth=10`). This model maps non-linear radar boundaries cleanly and keeps the model lightweight enough for fast local inference.
 
-### 4. Real-Time Inference (`live.py`)
+### 4. Real-Time Inference (`classical_ml/live.py`)
 The live application streams raw data directly into a rolling `collections.deque` buffer of size 20. Every 0.1 seconds, the buffer computes the rolling velocity, acceleration, standard deviation, and FFT centroid on the fly, feeding them directly into `ld2410_model.pkl` for immediate classification.
 
 ---
@@ -63,11 +63,11 @@ The model achieves a **96.2% overall accuracy** on the holdout test set.
 ### Confusion Matrix
 Most misclassifications occur at the boundary of high-energy motions (e.g., distinguishing a very fast walk from a sudden punch).
 
-![Confusion Matrix](./images/confusion.png)
+![Confusion Matrix](./classical_ml/images/confusion.png)
 
 ### Feature Importance
 
-![Feature Importance](./images/importance.png)
+![Feature Importance](./classical_ml/images/importance.png)
 
 * **Standard Deviation (std):** The most critical feature for isolating high-energy, dynamic states (walking/punching) from resting states.
 * **Spectral Centroid:** The key differentiator for rhythmic, micro-motion patterns like panting.
@@ -88,10 +88,10 @@ Most misclassifications occur at the boundary of high-energy motions (e.g., dist
 pip install pandas numpy scipy scikit-learn matplotlib seaborn joblib pyserial
 
 # 2. Collect training data (Ensure you verify your COM/tty port inside the script)
-python data_extraction.py
+python classical_ml/data_extraction.py
 
 # 3. Process data and train the model
-# Open and execute all cells in notebooks/processing.ipynb and notebooks/training.ipynb
+# Open and execute all cells in classical_ml/notebooks/processing.ipynb and classical_ml/notebooks/training.ipynb
 
 # 4. Spin up the real-time inference app
-python live.py
+python classical_ml/live.py
