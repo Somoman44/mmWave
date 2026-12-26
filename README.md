@@ -10,7 +10,8 @@ The goal of this project was to explore non-invasive ambient sensing for smart h
 1. **UART Hardware Interface:** Setting up stable serial communication with the sensor using USB-to-TTL hardware was an initial hurdle, requiring careful debugging of baud rates and pin configurations.
 2. **Binary Data Parsing:** Decoding the sensor's raw binary engineering-mode packets stream was highly complex. I resolved this by leveraging Python-based serial streams to smoothly parse frame headers and extract accurate energy gate arrays.
 3. **Feature Selection & Engineering:** Identifying which features would actually give the model high separability required extensive research. Standard distance data wasn't enough, which led me to dive into frequency-domain feature engineering (Spectral Centroids) to successfully isolate micro-movements like heavy breathing/panting.
-4. **Real-Time Pipeline Latency:** Migrating from offline notebook training to live inference introduced strict timing constraints. While the live script successfully runs predictions on a rolling buffer, optimizing latency and handling edge-case signal noise remains an ongoing, iterative challenge.
+4. **Model Architecture & Overfitting:** With a small session-based dataset (3 training takes per class), picking a neural architecture with enough capacity to learn subtle radar signatures for several epochs before overfitting was tricky. Moving from `Tiny2DCNN` (14,517 params) to the more compact `CNN1DGRU` (8,325 params) alongside `Dropout(0.25)`, class-weighted cross-entropy, and early stopping on validation macro-F1 helped achieve steady learning (val loss bottoming around epochs 7–8) and better generalization on unseen takes.
+5. **Real-Time Pipeline Latency:** Migrating from offline notebook training to live inference introduced strict timing constraints. While the live script successfully runs predictions on a rolling buffer, optimizing latency and handling edge-case signal noise remains an ongoing, iterative challenge.
 
 ---
 
@@ -34,64 +35,128 @@ The HLK-LD2410 is a Frequency-Modulated Continuous-Wave (FMCW) radar operating a
 
 ## ⚙️ Architecture & Pipeline
 
-The pipeline is split into four sequential modules, moving from raw UART serial streams to a live machine learning inference loop.
+The deep learning pipeline in `deepL/` moves directly from raw per-gate radar energy tensors to end-to-end neural sequence classification, with a leak-free session-based split (`take_01..03` train, `take_04` val, `take_05` test).
 
+> **Shared Deep Learning Input / Output Contract**
+> - **Input:** `(B, 2, 20, 9) float32` — `C=2` channels (`m0..m8` moving, `s0..s8` static), `T=20` time steps (~2 s at 10 Hz), `G=9` range gates, normalized to `[0.0, 1.0]` (`/ 100.0`).
+> - **Output:** `(B, 5) float32` — raw class logits (`standing=0`, `static=1`, `panting=2`, `walking=3`, `punching=4`).
 
+### 1. Data Windowing & Leak-Free Split (`deepL/src/data_pipeline.py`, `deepL/src/dataset.py`)
+Each recorded CSV session (~25 s, 5 takes per class) is sliced independently with a sliding window of **20 time steps** (stride `1`) into `(N, 2, 20, 9) float32` tensors without rolling-mean smoothing. Sessions are split strictly by file (`take_01..03` train, `take_04` val, `take_05` test) so zero windows leak across splits.
 
-### 1. Data Collection (`classical_ml/data_extraction.py`)
-Interfaces with the LD2410 over serial using its raw engineering mode (~10 Hz sampling rate). It captures `Detection_Distance`, `Moving_Energy`, and `Static_Energy` across 9 active distance gates and outputs labeled CSV data.
+### 2. Model Architectures
 
-### 2. Signal Processing & Feature Engineering (`classical_ml/notebooks/processing.ipynb`)
-Raw radar reflections are incredibly noisy. To fix this, we apply a sliding window of **20 time-steps** (~2 seconds of context) and derive four temporal and frequency features:
-* **Velocity:** First derivative of the moving window.
-* **Acceleration:** Second derivative, crucial for detecting sudden impulses like punching.
-* **Standard Deviation (Std):** Measures the signal variance and overall movement intensity.
-* **Spectral Centroid (FFT):** Calculated using `scipy.fft` inside `classical_ml/utils/centroid.py`. It computes the "center of mass" of the frequency spectrum, which accurately catches rhythmic patterns like walking or panting.
+#### Classical Baseline (`ExtraTreesClassifier` — 90 trees, depth 10)
+For benchmarking on the exact same session split (`deepL/notebooks/baseline_extratrees.ipynb`), the classical baseline reduces a 1D `Detection_Distance` window of length `T=20` into 4 hand-crafted summary features (`velocity`, `std`, `acceleration`, and FFT spectral `centroid`) and aggregates votes across 90 randomized decision trees.
 
-### 3. Model Training (`classical_ml/notebooks/training.ipynb`)
-Features are aggregated into a unified dataset. We use an **Extra Trees Classifier** (`n_estimators=90`, `max_depth=10`). This model maps non-linear radar boundaries cleanly and keeps the model lightweight enough for fast local inference.
+![ExtraTrees Baseline Architecture](./deepL/assets/extratrees_baseline_architecture.svg)
 
-### 4. Real-Time Inference (`classical_ml/live.py`)
-The live application streams raw data directly into a rolling `collections.deque` buffer of size 20. Every 0.1 seconds, the buffer computes the rolling velocity, acceleration, standard deviation, and FFT centroid on the fly, feeding them directly into `ld2410_model.pkl` for immediate classification.
+#### Tiny 2D-CNN (`Tiny2DCNN` — 14,517 params)
+Treats each `(2, 20, 9)` radar window like a 2-channel 2D image (time × range gate). Three `3×3` convolutional blocks (`Conv2d → BatchNorm2d → ReLU`) extract joint spatio-temporal patterns, downsampling via `MaxPool2d(2)` in the first two blocks and collapsing spatially with `AdaptiveAvgPool2d((1, 1))` before `Dropout(0.25) → Linear(32, 5)`.
+
+![Tiny 2D-CNN Architecture](./deepL/assets/tiny_2d_cnn_architecture.svg)
+
+| Stage | Layer(s) | Output Shape | Params |
+| --- | --- | --- | ---: |
+| Input | Moving + static range–time window | `(B, 2, 20, 9)` | — |
+| Conv Block 1 | `Conv2d(2→16, k=3, p=1)` → `BN` → `ReLU` → `MaxPool2d(2)` | `(B, 16, 10, 4)` | 336 |
+| Conv Block 2 | `Conv2d(16→32, k=3, p=1)` → `BN` → `ReLU` → `MaxPool2d(2)` | `(B, 32, 5, 2)` | 4,704 |
+| Conv Block 3 | `Conv2d(32→32, k=3, p=1)` → `BN` → `ReLU` → `AdaptiveAvgPool2d(1,1)` | `(B, 32, 1, 1)` | 9,312 |
+| Head | `Flatten` → `Dropout(0.25)` → `Linear(32→5)` | `(B, 5)` | 165 |
+| **Total** | | | **14,517** |
+
+#### 1D-CNN + GRU (`CNN1DGRU` — 8,325 params)
+Separates local feature extraction from temporal sequence modeling using nearly half the parameters of `Tiny2DCNN`. It flattens the 2×9 range gates into 18 channels `(B, 18, 20)`, encodes short-range transitions (~0.3 s) with `Conv1d(18→32, k=3, p=1) → BN1d → ReLU`, and feeds the resulting 20-step sequence into a 1-layer many-to-one `GRU(32→32)`. Only the final hidden state **`h₂₀` (`h_n[-1]`)** is passed to `Dropout(0.25) → Linear(32, 5)`.
+
+![1D-CNN + GRU Many-to-One Architecture](./deepL/assets/cnn1d_gru_many_to_one_architecture.svg)
+
+| Stage | Layer(s) | Output Shape | Params |
+| --- | --- | --- | ---: |
+| Input | Moving + static range–time window | `(B, 2, 20, 9)` | — |
+| Flatten Gates | `permute(0,1,3,2)` → `reshape(B, 18, 20)` | `(B, 18, 20)` | — |
+| 1D-CNN Encoder | `Conv1d(18→32, k=3, p=1)` → `BN1d` → `ReLU` | `(B, 32, 20)` | 1,824 |
+| To Sequence | `permute(0, 2, 1)` | `(B, 20, 32)` | — |
+| GRU (Many-to-One) | `GRU(32→32, num_layers=1)` → take `h_n[-1]` | `(B, 32)` | 6,336 |
+| Head | `Dropout(0.25)` → `Linear(32→5)` | `(B, 5)` | 165 |
+| **Total** | | | **8,325** |
+
+### 3. Training & Experiment Tracking (`deepL/notebooks/cnn1d_gru_mlflow.ipynb`)
+Both PyTorch architectures are trained with class-weighted cross-entropy, AdamW, and early stopping on validation macro-F1, with runs, parameters, and artifacts tracked in MLflow (`ld2410_har`).
+
+### 4. Real-Time Inference (`deepL/src/live_dl.py`)
+The live script loads the exported `deepL/models/cnn1d_gru.pt2` model via `torch.export.load`, buffers incoming `(2, 9)` moving/static frames inside a `collections.deque(maxlen=20)` at ~10 Hz, normalizes each window by `100.0`, and prints the predicted activity, softmax confidence, and inference latency in real time.
 
 ---
 
 ## 📊 Evaluation & Metrics
 
-The model achieves a **96.2% overall accuracy** on the holdout test set.
+Evaluated on the same leak-free session split (`take_01..03` train, `take_04` val, `take_05` test):
 
-### Confusion Matrix
-Most misclassifications occur at the boundary of high-energy motions (e.g., distinguishing a very fast walk from a sudden punch).
+| Model | Input | Params / Size | Best Epoch | Val Macro-F1 | Test Accuracy | Test Macro-F1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `ExtraTreesClassifier` (Baseline) | `(B, 4)` distance features | 90 trees (depth 10) | — | 0.301 | 0.457 | 0.415 |
+| `Tiny2DCNN` | `(B, 2, 20, 9)` raw gates | 14,517 params | 7 | 0.564 | 0.756 | 0.755 |
+| **`CNN1DGRU`** | `(B, 2, 20, 9)` raw gates | **8,325 params** | 8 | **0.572** | **0.786** | **0.782** |
 
-![Confusion Matrix](./classical_ml/images/confusion.png)
+`CNN1DGRU` outperforms both `Tiny2DCNN` (+3.0% accuracy, +2.7% macro-F1) and the `ExtraTreesClassifier` baseline (+32.9% accuracy, +36.7% macro-F1) while using 43% fewer trainable parameters than `Tiny2DCNN`.
 
-### Feature Importance
+### Range–Time Heatmaps
+Sample normalized moving (`m0..m8`) and static (`s0..s8`) energy windows across all 5 classes (`deepL/debug_out/heatmaps.png`). Notice how dynamic classes (`walking`, `punching`) spread moving energy across gates over time, while `standing` and `panting` remain localized with distinct pulsing patterns.
 
-![Feature Importance](./classical_ml/images/importance.png)
+![Per-Class Range-Time Heatmaps](./deepL/debug_out/heatmaps.png)
 
-* **Standard Deviation (std):** The most critical feature for isolating high-energy, dynamic states (walking/punching) from resting states.
-* **Spectral Centroid:** The key differentiator for rhythmic, micro-motion patterns like panting.
-* **Velocity & Acceleration:** Vital for pinpointing sharp, high-rate physical changes (punching).
+### Confusion Matrices
+
+While the `ExtraTreesClassifier` baseline handles `static` perfectly (231/231), it struggles to separate subtle in-place motions (`standing`, `panting`, `punching`). Both deep learning models improve dramatically while keeping perfect `static` accuracy, with `CNN1DGRU` reducing `panting` and `walking` misclassifications further compared to `Tiny2DCNN`.
+
+| ExtraTrees Baseline  | Tiny 2D-CNN  | 1D-CNN + GRU  |
+| :---: | :---: | :---: |
+| ![ExtraTrees Baseline Confusion Matrix](./deepL/debug_out/baseline_cm.png) | ![Tiny 2D-CNN Confusion Matrix](./deepL/debug_out/tiny_2d_cnn_cm.png) | ![CNN1D-GRU Confusion Matrix](./deepL/debug_out/cnn1d_gru_cm.png) |
+
+### Training Curves (`CNN1DGRU`)
+Loss and macro-F1 progression over 16 epochs on train vs. validation splits. Validation loss bottoms around epochs 7–8 and validation macro-F1 peaks near epoch 6 before mild overfitting sets in as training loss continues to fall.
+
+![CNN1D-GRU Training Curves](./deepL/debug_out/cnn1d_gru_curves.png)
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-* Python 3.8+
-* An HLK-LD2410 sensor connected to your machine via a USB-to-TTL serial adapter (e.g., CP2102).
+* Python 3.10+ (tested with 3.13)
+* An HLK-LD2410 sensor connected via a USB-to-TTL serial adapter (e.g., CP2102) — required only for data collection and live inference
 
-### Installation & Run Steps
+### Setup & Run Steps
 
 ```bash
-# 1. Clone the repository and install dependencies
-pip install pandas numpy scipy scikit-learn matplotlib seaborn joblib pyserial
+# 1. Create and activate a virtual environment (optional, recommended)
+python -m venv .venv
+# Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate
 
-# 2. Collect training data (Ensure you verify your COM/tty port inside the script)
-python classical_ml/data_extraction.py
+# 2. Install base dependencies and deep learning tooling
+pip install -r requirements.txt
+pip install torch mlflow pytest
 
-# 3. Process data and train the model
-# Open and execute all cells in classical_ml/notebooks/processing.ipynb and classical_ml/notebooks/training.ipynb
+# 3. Verify data pipeline, tensor shapes, zero session leakage, and live helpers
+pytest deepL/tests/
 
-# 4. Spin up the real-time inference app
-python classical_ml/live.py
+# 4. (Optional) Regenerate per-class range–time heatmaps into deepL/debug_out/
+python deepL/src/visualize.py
+
+# 5. Train & compare models (outputs plots to deepL/debug_out/ and exports cnn1d_gru.pt2)
+# Open and run deepL/notebooks/cnn1d_gru_mlflow.ipynb
+# Optionally run baseline_extratrees.ipynb and tiny_cnn.ipynb
+
+# 6. (Optional) Inspect MLflow experiment runs
+mlflow ui --backend-store-uri sqlite:///deepL/mlflow.db
+
+# 7. Run real-time inference (update PORT in deepL/src/live_dl.py if not COM3)
+python deepL/src/live_dl.py
+```
+
+### Repository Layout
+* `deepL/src/` — `data_pipeline.py`, `dataset.py`, `visualize.py`, and `live_dl.py`
+* `deepL/notebooks/` — `baseline_extratrees.ipynb`, `tiny_cnn.ipynb`, and `cnn1d_gru_mlflow.ipynb`
+* `deepL/models/` — exported `cnn1d_gru.pt2` model loaded via `torch.export.load`
+* `deepL/tests/` — `test_data_pipeline.py` and `test_live_dl.py`
+* `classical_ml/` — original classical ML pipeline (`data_extraction.py`, `notebooks/processing.ipynb`, `notebooks/training.ipynb`, and `live.py`)
